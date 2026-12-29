@@ -11,7 +11,8 @@ public record ProjectResponse(
         String appType,
         ProjectStatus status,
         String errorMessage,
-        Integer hostPort
+        Integer hostPort,
+        String ownerName
 ) {
     public static ProjectResponse from(Project project) {
         return new ProjectResponse(
@@ -20,7 +21,8 @@ public record ProjectResponse(
                 project.getAppType(),
                 project.getStatus(),
                 project.getErrorMessage(),
-                project.getHostPort()
+                project.getHostPort(),
+                project.getOwner().getUsername()
         );
     }
 }

@@ -18,6 +18,8 @@ import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -63,13 +65,45 @@ public class ProjectTerminalService {
             );
             terminals.put(key, terminal);
             if (project.getHostPort() != null) {
+                boolean previewRunning = isPreviewResponding(project.getHostPort());
                 send(projectId, connectionId, userId, "STATUS",
-                        "Preview URL: http://localhost:" + project.getHostPort() + "/\r\n", null);
+                        "Browser preview URL: http://localhost:" + project.getHostPort() + "/\r\n"
+                                + "(The 172.x.x.x URL printed by Vite is internal to the container.)\r\n"
+                                + (previewRunning
+                                ? "Project server is already running; do not start a second dev server.\r\n"
+                                : "Start the app with: " + terminalStartCommand(project.getAppType()) + "\r\n"), null);
             }
-            send(projectId, connectionId, userId, "STATUS", "Terminal connected.\r\n", null);
+            send(projectId, connectionId, userId, "READY", "Terminal connected.\r\n", null);
             Thread.ofVirtual().name("project-terminal-" + connectionId).start(() -> pumpOutput(key, terminal));
         } catch (Exception exception) {
             send(projectId, connectionId, userId, "ERROR", null, safeMessage(exception));
+        }
+    }
+
+    public Project startPreview(UUID projectId, UUID userId) {
+        Object startLock = projectStartLocks.computeIfAbsent(projectId, ignored -> new Object());
+        synchronized (startLock) {
+            try {
+                Project project = ensureRunning(projectId, userId);
+                if (project.getHostPort() == null) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "Preview port was not allocated");
+                }
+                if (!isPreviewResponding(project.getHostPort())) {
+                    launchProjectInContainer(project);
+                    if (!waitForHostPort(project.getHostPort(), 90_000)) {
+                        throw new ResponseStatusException(
+                                HttpStatus.GATEWAY_TIMEOUT,
+                                "Project server did not start in time. Check the terminal for startup errors."
+                        );
+                    }
+                }
+                return project;
+            } catch (IOException exception) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Could not start project preview", exception);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Project preview start was interrupted");
+            }
         }
     }
 
@@ -160,11 +194,18 @@ public class ProjectTerminalService {
     private Project ensureRunning(UUID projectId, UUID userId) throws IOException, InterruptedException {
         Object startLock = projectStartLocks.computeIfAbsent(projectId, ignored -> new Object());
         synchronized (startLock) {
-            Project project = projectService.getOwned(projectId, userId);
+            Project project = projectService.getAccessible(projectId, userId);
             if (project.getStatus() != ProjectStatus.READY || project.getRootPath() == null) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Project is not ready");
             }
+            creator.configureProjectRunCommand(Path.of(project.getRootPath()), project.getAppType());
             if (project.getContainerName() != null && creator.isContainerRunning(project.getContainerName())) {
+                if (creator.supportsFilePolling(project.getAppType())
+                        && !Boolean.TRUE.equals(project.getPreviewWatchEnabled())) {
+                    creator.restartWithFilePolling(project);
+                    project.setPreviewWatchEnabled(true);
+                    projects.save(project);
+                }
                 return project;
             }
 
@@ -175,9 +216,69 @@ public class ProjectTerminalService {
             );
             project.setContainerName(runInfo.containerName());
             project.setHostPort(runInfo.hostPort());
+            project.setPreviewWatchEnabled(creator.supportsFilePolling(project.getAppType()));
             projects.save(project);
             return project;
         }
+    }
+
+    private void launchProjectInContainer(Project project) throws IOException, InterruptedException {
+        String command = projectStartCommand(project.getAppType());
+        String shellCommand = "pidfile=/tmp/codeforge-preview.pid; "
+                + "if [ -f \"$pidfile\" ] && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; then exit 0; fi; "
+                + "nohup sh -c '" + command + "' >/tmp/codeforge-preview.log 2>&1 </dev/null & "
+                + "echo $! > \"$pidfile\"";
+        Process process = new ProcessBuilder(
+                "docker", "exec", "-d", "-w", "/app", project.getContainerName(), "sh", "-c", shellCommand
+        ).redirectErrorStream(true).start();
+        if (!process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            process.waitFor();
+            throw new IOException("Project preview start command timed out");
+        }
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        if (process.exitValue() != 0) {
+            throw new IOException("Project preview start command failed: " + output);
+        }
+    }
+
+    private boolean waitForHostPort(int port, long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (isPreviewResponding(port)) return true;
+            Thread.sleep(350);
+        }
+        return isPreviewResponding(port);
+    }
+
+    private boolean isPreviewResponding(int port) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/").openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(500);
+            connection.setReadTimeout(1_200);
+            return connection.getResponseCode() < 500;
+        } catch (IOException exception) {
+            return false;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private String projectStartCommand(String appType) {
+        return switch (appType.toLowerCase()) {
+            case "react", "vue", "vite" -> "npm run dev -- --host 0.0.0.0 --port 5173 --strictPort";
+            case "angular" -> "npx ng serve --host 0.0.0.0 --port 4200";
+            case "next", "nextjs", "next.js" -> "npm run dev -- --hostname 0.0.0.0 --port 3000";
+            case "node", "nodejs" -> "npm start";
+            case "spring", "springboot", "spring-boot" -> "java -jar /app/app.jar --server.port=8081";
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported project type");
+        };
+    }
+
+    private String terminalStartCommand(String appType) {
+        return projectStartCommand(appType);
     }
 
     private String[] buildTerminalCommand(String containerName, UUID connectionId) {

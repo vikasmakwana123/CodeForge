@@ -28,7 +28,7 @@ import java.util.stream.Stream;
 @Service
 public class FileWatcherService {
     private static final Logger logger = LoggerFactory.getLogger(FileWatcherService.class);
-    private static final Set<String> IGNORED_DIRECTORIES = Set.of("node_modules", ".git", "target", "dist");
+    private static final Set<String> IGNORED_DIRECTORIES = Set.of("node_modules", ".git", "target");
 
     private final SimpMessagingTemplate messagingTemplate;
     private final ProjectRepository projects;
@@ -132,15 +132,12 @@ public class FileWatcherService {
                         }
                     }
 
-                    messagingTemplate.convertAndSendToUser(
-                            watched.ownerId().toString(),
-                            "/queue/files",
-                            new FileChangeEvent(
-                                    watched.projectId(),
-                                    event.kind().name(),
-                                    relativePath
-                            )
-                    );
+                    FileChangeEvent change = new FileChangeEvent(
+                            watched.projectId(), event.kind().name(), relativePath);
+                    messagingTemplate.convertAndSendToUser(watched.ownerId().toString(), "/queue/files", change);
+                    for (UUID collaboratorId : projects.findCollaboratorIds(watched.projectId())) {
+                        messagingTemplate.convertAndSendToUser(collaboratorId.toString(), "/queue/files", change);
+                    }
                 }
             }
             if (!key.reset()) {

@@ -6,6 +6,8 @@ import lombok.Setter;
 
 import java.time.Instant;
 import java.util.UUID;
+import java.util.HashSet;
+import java.util.Set;
 
 @Entity
 @Table(name = "projects",
@@ -36,11 +38,22 @@ public class Project {
     private String containerName;
     private Integer hostPort;
 
+    private Boolean previewWatchEnabled = false;
+
     private String rootPath;
 
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "owner_id", nullable = false)
     private User owner;
+
+    @ManyToMany(fetch = FetchType.LAZY)
+    @JoinTable(
+            name = "project_collaborators",
+            joinColumns = @JoinColumn(name = "project_id"),
+            inverseJoinColumns = @JoinColumn(name = "user_id"),
+            uniqueConstraints = @UniqueConstraint(columnNames = {"project_id", "user_id"})
+    )
+    private Set<User> collaborators = new HashSet<>();
 
     private Instant createdAt = Instant.now();
     private Instant updatedAt = Instant.now();

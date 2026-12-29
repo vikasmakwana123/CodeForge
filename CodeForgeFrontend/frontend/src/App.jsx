@@ -6,6 +6,7 @@ import LoginPage from './components/LoginPage'
 import RegisterPage from './components/RegisterPage'
 import ForgotPasswordPage from './components/ForgotPasswordPage'
 import CreateProjectPage from './page/CreateProjectPage'
+import MyProjectsPage from './page/MyProjectsPage'
 import PlaygroundPage from './page/PlaygroundPage'
 
 function App() {
@@ -39,6 +40,7 @@ function App() {
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/create" element={<CreateProjectPage />} />
+          <Route path="/myprojects" element={<MyProjectsPage />} />
           <Route path="/playground/:projectId?" element={<PlaygroundPage />} />
           <Route path="*" element={<LandingPage />} />
         </Routes>

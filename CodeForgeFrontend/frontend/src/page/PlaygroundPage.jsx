@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
-import api, { getAccessToken } from '../api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import api, { getAccessToken, useAuthStatus } from '../api'
 import Editor from '@monaco-editor/react'
 import { Client } from '@stomp/stompjs'
 import { FaCss3Alt, FaArrowDown } from 'react-icons/fa'
 import { FiFile, FiFolder, FiFolder as FiFolderOpen } from 'react-icons/fi'
 import { SiJavascript, SiJson } from 'react-icons/si'
-import { Link, useParams } from 'react-router-dom'
+import { Link, Navigate, useParams } from 'react-router-dom'
 import SockJS from 'sockjs-client'
 import './PlaygroundPage.css'
 import Terminal from '../components/Terminal'
+import AgentChatPanel from '../components/AgentChatPanel'
+import { VscNewFile ,VscNewFolder } from "react-icons/vsc";
+import { FaRegFolder } from "react-icons/fa";
 
 const demoFiles = [
   { name: 'src', isDirectory: true, children: [{ name: 'App.jsx', isDirectory: false }, { name: 'main.jsx', isDirectory: false }, { name: 'index.css', isDirectory: false }] },
@@ -62,6 +65,7 @@ function TreeNode({ node, path = '', onOpen, activePath, selectedPath, onSelect 
 
 function PlaygroundPage() {
   const { projectId } = useParams()
+  const isAuthenticated = useAuthStatus()
   const [tree, setTree] = useState(sortTree(demoFiles))
   const [treeStatus, setTreeStatus] = useState(projectId ? 'Loading project tree...' : 'Demo workspace')
   const [openFiles, setOpenFiles] = useState([])
@@ -69,12 +73,59 @@ function PlaygroundPage() {
   const [content, setContent] = useState(demoContent['App.jsx'])
   const [imagePreviewUrl, setImagePreviewUrl] = useState('')
   const [saved, setSaved] = useState(true)
+  const [fileLoadError, setFileLoadError] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [selectedPath, setSelectedPath] = useState('')
   const [connectionStatus, setConnectionStatus] = useState(projectId ? 'CONNECTING' : 'LOCAL')
+  const [projectDetails, setProjectDetails] = useState({ projectId: null, name: '' })
   const [preview, setPreview] = useState({ projectId: null, hostPort: null, status: 'loading' })
   const [isSaving, setIsSaving] = useState(false)
   const [isTerminalOpen, setIsTerminalOpen] = useState(false)
+  const [isAgentChatOpen, setIsAgentChatOpen] = useState(false)
+  const [isStartingPreview, setIsStartingPreview] = useState(false)
+  const [remoteUpdate, setRemoteUpdate] = useState(null)
+  const [terminalHeight, setTerminalHeight] = useState(200)
+  const monacoWrapRef = useRef(null)
+  const terminalResizeRef = useRef(null)
+  const fileTreeRefreshTimeoutRef = useRef(null)
+  const activePathRef = useRef(activePath)
+  const contentRef = useRef(content)
+  const savedRef = useRef(saved)
+  activePathRef.current = activePath
+  contentRef.current = content
+  savedRef.current = saved
+
+  const getMaxTerminalHeight = () => Math.max(
+    100,
+    (monacoWrapRef.current?.clientHeight || window.innerHeight) - 146,
+  )
+
+  const startTerminalResize = (event) => {
+    event.preventDefault()
+    terminalResizeRef.current = { y: event.clientY, height: terminalHeight }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const resizeTerminal = (event) => {
+    if (!terminalResizeRef.current) return
+    const drag = terminalResizeRef.current
+    const nextHeight = drag.height - (event.clientY - drag.y)
+    setTerminalHeight(Math.min(getMaxTerminalHeight(), Math.max(100, nextHeight)))
+  }
+
+  const stopTerminalResize = () => {
+    terminalResizeRef.current = null
+  }
+
+  const handleTerminalResizeKeyDown = (event) => {
+    const adjustment = event.key === 'ArrowUp' ? 16 : event.key === 'ArrowDown' ? -16 : 0
+    if (!adjustment) return
+    event.preventDefault()
+    setTerminalHeight((height) => Math.min(
+      getMaxTerminalHeight(),
+      Math.max(100, height + adjustment),
+    ))
+  }
 
   useEffect(() => {
     if (!projectId) return undefined
@@ -86,7 +137,8 @@ function PlaygroundPage() {
         const response = await api.get(`/api/projects/${projectId}`)
         if (!active) return
 
-        const { hostPort, status } = response.data
+        const { hostPort, name, status } = response.data
+        if (typeof name === 'string') setProjectDetails({ projectId, name })
         if (Number.isInteger(hostPort)) {
           setPreview({ projectId, hostPort, status: 'ready' })
           return
@@ -114,13 +166,12 @@ function PlaygroundPage() {
     if (imagePreviewUrl) URL.revokeObjectURL(imagePreviewUrl)
   }, [imagePreviewUrl])
 
-  const refreshTree = () => {
-    if (!projectId) return Promise.resolve()
-    return api.get(`/api/projects/${projectId}/tree`).then((response) => {
-      setTree(sortTree(response.data.children || []))
-      setTreeStatus('Connected workspace')
-    })
-  }
+  const refreshTree = useCallback(async () => {
+    if (!projectId) return
+    const response = await api.get(`/api/projects/${projectId}/tree`)
+    setTree(sortTree(response.data.children || []))
+    setTreeStatus('Connected workspace')
+  }, [projectId])
 
   const loadInitialFile = (nextTree) => {
     const availableFiles = flattenFiles(nextTree)
@@ -157,7 +208,28 @@ function PlaygroundPage() {
         setConnectionStatus('LIVE')
         client.subscribe('/user/queue/files', (message) => {
           const event = JSON.parse(message.body)
-          if (event.projectId === projectId) refreshTree()
+          if (event.projectId === projectId) {
+            window.clearTimeout(fileTreeRefreshTimeoutRef.current)
+            fileTreeRefreshTimeoutRef.current = window.setTimeout(() => {
+              refreshTree().catch(() => setTreeStatus('Could not refresh project tree'))
+            }, 300)
+
+            if (event.type === 'ENTRY_MODIFY' && event.path === activePathRef.current) {
+              api.get('/api/files', { params: { projectId, path: event.path } })
+                .then((response) => {
+                  const latestContent = response.data?.content ?? response.data ?? ''
+                  if (activePathRef.current !== event.path) return
+                  if (latestContent === contentRef.current || savedRef.current) {
+                    setContent(latestContent)
+                    setSaved(true)
+                    setRemoteUpdate(null)
+                  } else {
+                    setRemoteUpdate({ path: event.path, content: latestContent })
+                  }
+                })
+                .catch(() => {})
+            }
+          }
         })
       },
       onDisconnect: () => setConnectionStatus('OFFLINE'),
@@ -175,8 +247,11 @@ function PlaygroundPage() {
       },
     })
     client.activate()
-    return () => client.deactivate()
-  }, [projectId])
+    return () => {
+      window.clearTimeout(fileTreeRefreshTimeoutRef.current)
+      void client.deactivate()
+    }
+  }, [projectId, refreshTree])
 
   const files = useMemo(() => flattenFiles(tree), [tree])
   const activeFile = files.find((file) => file.path === activePath) || { name: activePath.split('/').pop(), path: activePath }
@@ -184,11 +259,14 @@ function PlaygroundPage() {
   const projectPreview = preview.projectId === projectId
     ? preview
     : { hostPort: null, status: 'loading' }
+  const projectName = projectDetails.projectId === projectId ? projectDetails.name : ''
   const previewUrl = projectPreview.hostPort
     ? `${window.location.protocol}//${window.location.hostname}:${projectPreview.hostPort}/`
     : null
 
   const openFile = async (node, path) => {
+    setFileLoadError(false)
+    setStatusMessage('')
     setActivePath(path)
     setSelectedPath(path)
     setOpenFiles((current) => current.includes(path) ? current : [...current, path])
@@ -217,8 +295,10 @@ function PlaygroundPage() {
       setContent(response.data?.content ?? response.data ?? '')
       setSaved(true)
     } catch (error) {
-      setContent(`// Could not read ${path}\n// ${error.response?.data?.error || error.message}\n`)
-      setSaved(false)
+      setContent('')
+      setSaved(true)
+      setFileLoadError(true)
+      setStatusMessage(`Could not read ${path}: ${error.response?.data?.error || error.message}`)
     }
   }
 
@@ -232,11 +312,12 @@ function PlaygroundPage() {
   }
 
   const saveFile = async () => {
+    if (fileLoadError) return
     if (!projectId || !activePath || isImageFile(activePath)) return setSaved(true)
     setIsSaving(true)
     try {
       await api.put('/api/files', content, { params: { projectId, path: activePath }, headers: { 'Content-Type': 'text/plain' } })
-      setSaved(true)
+      if (contentRef.current === content) setSaved(true)
     } catch (error) {
       setStatusMessage(error.response?.data?.error || error.message)
     } finally {
@@ -246,11 +327,41 @@ function PlaygroundPage() {
 
   const [statusMessage, setStatusMessage] = useState('')
 
+  const handleOpenPreview = async () => {
+    if (!projectId || isStartingPreview) return
+    setIsStartingPreview(true)
+    setStatusMessage('Starting the project preview…')
+    const previewWindow = window.open('about:blank', '_blank')
+    if (previewWindow) {
+      previewWindow.opener = null
+      previewWindow.document.title = 'Starting CodeForge preview…'
+      previewWindow.document.body.style.cssText = 'margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d11;color:#dce3e9;font:14px system-ui,sans-serif'
+      previewWindow.document.body.textContent = 'Starting your project preview. This tab will open automatically when the server is ready.'
+    }
+    try {
+      const response = await api.post(`/api/projects/${projectId}/preview`)
+      const hostPort = response.data?.hostPort
+      if (!Number.isInteger(hostPort)) throw new Error('The project preview did not return a port.')
+      setPreview({ projectId, hostPort, status: 'ready' })
+      setStatusMessage('Project preview is ready.')
+      const url = `${window.location.protocol}//${window.location.hostname}:${hostPort}/`
+      if (previewWindow && !previewWindow.closed) previewWindow.location.replace(url)
+      else window.open(url, '_blank', 'noopener,noreferrer')
+    } catch (error) {
+      if (previewWindow && !previewWindow.closed) previewWindow.close()
+      setStatusMessage(error.response?.data?.detail || error.response?.data?.message || error.response?.data?.error || error.message || 'Could not start project preview.')
+    } finally {
+      setIsStartingPreview(false)
+    }
+  }
+
   useEffect(() => {
-    if (saved || !activePath) return undefined
-    const saveTimer = setTimeout(() => saveFile(), 900)
+    if (saved || fileLoadError || !activePath) return undefined
+    const saveTimer = setTimeout(() => saveFile(), 300)
     return () => clearTimeout(saveTimer)
-  }, [content, activePath, projectId, saved])
+  }, [content, activePath, projectId, saved, fileLoadError])
+
+  if (projectId && !isAuthenticated) return <Navigate to="/login" replace />
 
   const createEntry = async (kind) => {
     if (!projectId) return setStatusMessage('Create actions require a project URL.')
@@ -296,33 +407,14 @@ function PlaygroundPage() {
       <div className="workspace-name">
         <span className="live-dot" />
         {projectId
-          ? `PROJECT / ${projectId.slice(0, 8)}`
+          ? `PROJECT / ${projectName || 'PROJECT'}`
           : "PLAYGROUND / LOCAL"}
       </div>
 
       <div className="playground-actions">
-        {projectId && (previewUrl ? (
-          <a
-            className="preview-button"
-            href={previewUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Open Preview ↗
-          </a>
-        ) : (
-          <span className="save-label" title={projectPreview.status === 'unavailable'
-            ? 'Could not load preview information from the backend'
-            : projectPreview.status === 'failed'
-              ? 'Project provisioning failed'
-              : 'The preview starts when the project terminal connects'}>
-            {projectPreview.status === 'unavailable'
-              ? 'PREVIEW STATUS UNAVAILABLE'
-              : projectPreview.status === 'failed'
-                ? 'PREVIEW UNAVAILABLE'
-                : 'PREVIEW STARTS WITH TERMINAL'}
-          </span>
-        ))}
+        {projectId && <button className="preview-button" onClick={handleOpenPreview} disabled={isStartingPreview}>
+          {isStartingPreview ? 'Starting preview…' : previewUrl ? 'Open Preview ↗' : 'Start Preview ↗'}
+        </button>}
         <span
           className={`save-label ${connectionStatus === "LIVE" ? "socket-live" : ""
             }`}
@@ -331,13 +423,22 @@ function PlaygroundPage() {
         </span>
 
         <span className="save-label">
-          {isSaving ? "SAVING" : saved ? "AUTO-SAVED" : "UNSAVED"}
+          {fileLoadError ? "READ FAILED" : isSaving ? "SAVING" : saved ? "AUTO-SAVED" : "UNSAVED"}
         </span>
+
+        <button
+          className={`agent-chat-toggle ${isAgentChatOpen ? 'agent-chat-toggle-active' : ''}`}
+          onClick={() => setIsAgentChatOpen((value) => !value)}
+          aria-expanded={isAgentChatOpen}
+          aria-controls="agent-chat-panel"
+        >
+          <span aria-hidden="true">✦</span> Agent Chat
+        </button>
 
         <button
           className="save-button"
           onClick={saveFile}
-          disabled={isSaving}
+          disabled={isSaving || fileLoadError}
         >
           Save now <span>⌘ S</span>
         </button>
@@ -353,22 +454,22 @@ function PlaygroundPage() {
         className={`explorer ${sidebarOpen ? "explorer-open" : ""
           }`}
       >
-        <div className="explorer-heading">
-          <span>EXPLORER</span>
+        <div className="explorer-heading  flex items-center justify-between">
+          <span className="">EXPLORER</span>
 
-          <div className="explorer-actions">
+          <div className="explorer-actions ">
             <button
               onClick={() => createEntry("file")}
               aria-label="New file"
             >
-              ＋
+              <VscNewFile />
             </button>
 
             <button
               onClick={() => createEntry("folder")}
               aria-label="New folder"
             >
-              ▱
+              <VscNewFolder />
             </button>
 
             <button
@@ -382,10 +483,10 @@ function PlaygroundPage() {
 
         <div className="project-root">
           <span className="tree-chevron">⌄</span>
-          <span className="root-icon">⌘</span>
+          <span className="root-icon"><FaRegFolder /></span>
 
           <strong>
-            {projectId ? "PROJECT FILES" : "CODEFORGE PROJECT"}
+            {projectId ? projectName || "PROJECT FILES" : "CODEFORGE PROJECT"}
           </strong>
         </div>
 
@@ -413,6 +514,22 @@ function PlaygroundPage() {
       </aside>
 
       <section className="editor-area">
+        {remoteUpdate?.path === activePath && (
+          <div className="remote-file-update" role="status">
+            <span>A collaborator updated this file. Your unsaved edits are preserved.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setContent(remoteUpdate.content)
+                setSaved(true)
+                setRemoteUpdate(null)
+              }}
+            >
+              Load latest version
+            </button>
+            <button type="button" onClick={() => setRemoteUpdate(null)}>Keep mine</button>
+          </div>
+        )}
         <div className="editor-tabs">
           {openFiles.length === 0 && (
             <div className="empty-tab">
@@ -463,13 +580,10 @@ function PlaygroundPage() {
           </span>
         </div>
 
-        <div className="monaco-wrap">
+        <div className="monaco-wrap" ref={monacoWrapRef}>
 
           <div
             className="monaco-editor-container"
-            style={{
-              height: isTerminalOpen ? "calc(100% - 200px)" : "100%",
-            }}
           >
             {imagePreviewUrl ? (
               <div className="image-preview">
@@ -486,6 +600,7 @@ function PlaygroundPage() {
                   setSaved(false);
                 }}
                 options={{
+                  readOnly: fileLoadError,
                   minimap: {
                     enabled: true,
                   },
@@ -503,29 +618,42 @@ function PlaygroundPage() {
           </div>
 
           {isTerminalOpen ? (
-            <div
-              className="terminal-container"
-              style={{
-                height: "200px",
-                position: "relative",
-              }}
-            >
-              <Terminal projectId={projectId} />
-
-              <FaArrowDown
-                style={{
-                  position: "absolute",
-                  top: "5px",
-                  right: "20px",
-                  color: "gray",
-                  fontSize: "20px",
-                  cursor: "pointer",
-                  zIndex: 10,
-                  transform: "rotate(180deg)",
-                }}
-                onClick={() => setIsTerminalOpen(false)}
+            <>
+              <div
+                className="terminal-resize-handle"
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize terminal"
+                aria-valuenow={terminalHeight}
+                aria-valuemin={100}
+                tabIndex={0}
+                onPointerDown={startTerminalResize}
+                onPointerMove={resizeTerminal}
+                onPointerUp={stopTerminalResize}
+                onPointerCancel={stopTerminalResize}
+                onKeyDown={handleTerminalResizeKeyDown}
               />
-            </div>
+              <div
+                className="terminal-container"
+                style={{ height: `${terminalHeight}px`, flexBasis: `${terminalHeight}px` }}
+              >
+                <Terminal projectId={projectId} />
+
+                <FaArrowDown
+                  style={{
+                    position: "absolute",
+                    top: "5px",
+                    right: "20px",
+                    color: "gray",
+                    fontSize: "20px",
+                    cursor: "pointer",
+                    zIndex: 10,
+                    transform: "rotate(180deg)",
+                  }}
+                  onClick={() => setIsTerminalOpen(false)}
+                />
+              </div>
+            </>
           ) : (
             <div
               className="terminal-closed"
@@ -563,6 +691,12 @@ function PlaygroundPage() {
           </span>
         </footer>
       </section>
+
+      <AgentChatPanel
+        projectId={projectId}
+        isOpen={isAgentChatOpen}
+        onClose={() => setIsAgentChatOpen(false)}
+      />
     </div>
   </main>
 }

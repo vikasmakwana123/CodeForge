@@ -108,7 +108,8 @@ const projectTypes = [
 function LandingPage() {
   const [activeIndex, setActiveIndex] = useState(0);
   const isAuthenticated = useAuthStatus();
-
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuRef = useRef(null);
   const dragStart = useRef(null);
 
   const active = frameworks[activeIndex];
@@ -147,6 +148,26 @@ function LandingPage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!profileMenuOpen) return undefined;
+
+    const closeOnOutsideClick = (event) => {
+      if (!profileMenuRef.current?.contains(event.target)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === "Escape") setProfileMenuOpen(false);
+    };
+
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [profileMenuOpen]);
+
   // --------------------------------------------------
   // Get framework based on carousel position
   // --------------------------------------------------
@@ -154,7 +175,7 @@ function LandingPage() {
   const getCard = (offset) => {
     return frameworks[
       (activeIndex + offset + frameworks.length) %
-        frameworks.length
+      frameworks.length
     ];
   };
 
@@ -170,6 +191,11 @@ function LandingPage() {
     if (index !== -1) {
       setActiveIndex(index);
     }
+  };
+
+  const handleLogout = () => {
+    setProfileMenuOpen(false);
+    clearAccessToken();
   };
 
   return (
@@ -220,7 +246,7 @@ function LandingPage() {
           </a>
 
           <a
-            href="https://github.com"
+            href="https://github.com/vikasmakwana123/CodeForge"
             target="_blank"
             rel="noreferrer"
           >
@@ -234,14 +260,41 @@ function LandingPage() {
         <div className="nav-actions">
 
           {isAuthenticated ? (
-            <>
-              <Link className="start-button" to="/create">
-                Create project <span>↗</span>
-              </Link>
-              <button className="sign-in" type="button" onClick={clearAccessToken}>
-                Log out
+            <div className="profile-menu-wrap" ref={profileMenuRef}>
+              <button
+                className="profile-trigger"
+                type="button"
+                onClick={() => setProfileMenuOpen((open) => !open)}
+                aria-label="Open profile menu"
+                aria-haspopup="menu"
+                aria-expanded={profileMenuOpen}
+                aria-controls="landing-profile-menu"
+              >
+                <img src="/ProfileImage.webp" alt="" />
+                <span>Profile</span>
+                <span className="profile-menu-chevron" aria-hidden="true">▾</span>
               </button>
-            </>
+              {profileMenuOpen && (
+                <div className="profile-menu-dropdown" id="landing-profile-menu" role="menu">
+                  <Link
+                    className="profile-menu-item"
+                    to="/myprojects"
+                    role="menuitem"
+                    onClick={() => setProfileMenuOpen(false)}
+                  >
+                    My Projects
+                  </Link>
+                  <button
+                    className="profile-menu-item profile-menu-logout"
+                    type="button"
+                    role="menuitem"
+                    onClick={handleLogout}
+                  >
+                    Log out
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <>
               <Link className="sign-in" to="/login">Sign in</Link>
@@ -355,8 +408,8 @@ function LandingPage() {
               offset === 0
                 ? "active"
                 : offset < 0
-                ? "left"
-                : "right";
+                  ? "left"
+                  : "right";
 
             const cardNumber =
               ((activeIndex +
@@ -466,11 +519,10 @@ function LandingPage() {
 
           <span
             style={{
-              width: `${
-                ((activeIndex + 1) /
+              width: `${((activeIndex + 1) /
                   frameworks.length) *
                 100
-              }%`,
+                }%`,
             }}
           />
 
@@ -543,10 +595,9 @@ function LandingPage() {
               <button
                 className={`
                   project-tile
-                  ${
-                    framework === active.name
-                      ? "selected"
-                      : ""
+                  ${framework === active.name
+                    ? "selected"
+                    : ""
                   }
                 `}
                 key={name}
@@ -592,11 +643,49 @@ function LandingPage() {
           DOCUMENTATION
       ================================================== */}
 
-      <section
-        id="docs"
-        className="docs-section"
-      >
-        {/* Add your documentation content here */}
+      <section id="docs" className="docs-section">
+        <div className="docs-content">
+          <p className="docs-eyebrow">DOCUMENTATION</p>
+          <h2>Build and collaborate in CodeForge</h2>
+          <p className="docs-intro">
+            Create projects, edit files, and work with teammates from one workspace.
+          </p>
+
+          <div className="docs-grid">
+            <article className="docs-card">
+              <h3>Create a project</h3>
+              <p>
+                Choose a project name and template. CodeForge provisions the project
+                and opens it in the editor when it is ready.
+              </p>
+            </article>
+
+            <article className="docs-card">
+              <h3>Work in the editor</h3>
+              <p>
+                Browse the project files, open a file to edit it, and use the terminal
+                to run commands. Save your changes as you work.
+              </p>
+            </article>
+
+            <article className="docs-card">
+              <h3>Invite collaborators</h3>
+              <p>
+                From My Projects, open Manage collaborators and add the email address
+                of someone with a CodeForge account. Project owners can also remove
+                collaborators from that list.
+              </p>
+            </article>
+
+            <article className="docs-card">
+              <h3>Share and manage projects</h3>
+              <p>
+                Projects shared with you appear under Shared with Me. Project owners
+                can download a project as a ZIP or delete it from My Projects.
+              </p>
+            </article>
+          </div>
+        </div>
       </section>
 
       {/* ==================================================

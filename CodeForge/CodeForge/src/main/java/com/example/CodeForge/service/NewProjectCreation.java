@@ -1,5 +1,8 @@
 package com.example.CodeForge.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -37,6 +40,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class NewProjectCreation {
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     /*
      * =========================================================
@@ -79,7 +83,10 @@ public class NewProjectCreation {
         try {
             Files.createDirectories(projectPath);
             if (isSpringType(normalizedType)) {
-                downloadAndExtractSpringProject(projectPath, appName);
+                Path appDirectory = projectPath.resolve(appName);
+                Files.createDirectories(appDirectory);
+                downloadAndExtractSpringProject(appDirectory, appName);
+                return appDirectory;
             } else {
                 runProcess(projectPath, buildProjectCommand(appName, normalizedType), "project generator");
             }
@@ -105,6 +112,7 @@ public class NewProjectCreation {
             throw new SecurityException("App directory must be inside the stored project folder");
         }
         int containerPort = resolvePortForType(normalizedType);
+        configureProjectRunCommand(appDirectory, normalizedType, containerPort);
         int hostPort = findAvailablePort();
         String containerName = "cf-" + projectId.toString().substring(0, 8);
         String imageName = containerName + "-img";
@@ -114,19 +122,7 @@ public class NewProjectCreation {
             runProcess(appDirectory, new String[]{
                     "docker", "build", "-t", imageName, normalizedAppDirectory.toString()
             }, "Docker build");
-            List<String> command = new ArrayList<>(List.of(
-                    "docker", "run", "-d", "--rm", "--name", containerName,
-                    "--memory=512m", "--cpus=1", "--pids-limit=256",
-                    "-p", hostPort + ":" + containerPort
-            ));
-            if (!isSpringType(normalizedType)) {
-                command.addAll(List.of(
-                        "-v", normalizedAppDirectory + ":/app",
-                        "-v", "/app/node_modules"
-                ));
-            }
-            command.add(imageName);
-            runProcess(appDirectory, command.toArray(String[]::new), "Docker container start");
+            runProjectContainer(appDirectory, normalizedAppDirectory, normalizedType, hostPort, containerName, imageName);
             return new RunInfo(containerName, hostPort, containerPort, imageName);
         } catch (IOException exception) {
             throw new IllegalStateException("Failed to start generated project in Docker: " + exception.getMessage(), exception);
@@ -134,6 +130,124 @@ public class NewProjectCreation {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Docker startup was interrupted", exception);
         }
+    }
+
+    public boolean supportsFilePolling(String appType) {
+        String normalizedType = validateAppType(appType);
+        return Set.of("react", "vue", "angular", "next", "nextjs", "next.js", "vite").contains(normalizedType);
+    }
+
+    public void restartWithFilePolling(Project project) {
+        if (project == null || project.getId() == null || project.getRootPath() == null
+                || project.getHostPort() == null || project.getContainerName() == null) {
+            throw new IllegalArgumentException("Project preview details are incomplete");
+        }
+        String normalizedType = validateAppType(project.getAppType());
+        if (!supportsFilePolling(normalizedType) || !project.getContainerName().matches("^cf-[a-f0-9]{8}$")) {
+            throw new IllegalArgumentException("Project preview does not support file polling");
+        }
+
+        Path projectsRoot = Paths.get(baseFolder).toAbsolutePath().normalize();
+        Path projectRoot = projectsRoot.resolve(project.getId().toString()).normalize();
+        Path appDirectory = Path.of(project.getRootPath()).toAbsolutePath().normalize();
+        if (!appDirectory.startsWith(projectRoot) || Files.isSymbolicLink(appDirectory)
+                || !Files.isDirectory(appDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            throw new SecurityException("Stored project directory is invalid");
+        }
+
+        try {
+            runProcess(projectRoot, new String[]{"docker", "rm", "-f", project.getContainerName()},
+                    "Existing project preview replacement");
+            runProjectContainer(
+                    projectRoot,
+                    appDirectory,
+                    normalizedType,
+                    project.getHostPort(),
+                    project.getContainerName(),
+                    project.getContainerName() + "-img"
+            );
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not restart project preview with file polling: " + exception.getMessage(), exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Project preview restart was interrupted", exception);
+        }
+    }
+
+    private void runProjectContainer(
+            Path workingDirectory,
+            Path appDirectory,
+            String appType,
+            int hostPort,
+            String containerName,
+            String imageName
+    ) throws IOException, InterruptedException {
+        int containerPort = resolvePortForType(appType);
+        List<String> command = new ArrayList<>(List.of(
+                "docker", "run", "-d", "--rm", "--name", containerName,
+                "--memory=512m", "--cpus=1", "--pids-limit=256",
+                "-p", hostPort + ":" + containerPort
+        ));
+        if (supportsFilePolling(appType)) {
+            command.addAll(List.of(
+                    "-e", "CHOKIDAR_USEPOLLING=true",
+                    "-e", "WATCHPACK_POLLING=true"
+            ));
+        }
+        if (!isSpringType(appType)) {
+            command.addAll(List.of("-v", appDirectory + ":/app", "-v", "/app/node_modules"));
+        }
+        command.add(imageName);
+        runProcess(workingDirectory, command.toArray(String[]::new), "Docker container start");
+    }
+
+    public void configureProjectRunCommand(Path appDirectory, String appType, int port) {
+        if (isSpringType(appType) || appType.equals("node") || appType.equals("nodejs")) return;
+        Path packageJson = appDirectory.resolve("package.json");
+        if (!Files.isRegularFile(packageJson)) return;
+        try {
+            JsonNode parsed = OBJECT_MAPPER.readTree(packageJson.toFile());
+            if (!(parsed instanceof ObjectNode root) || !(root.path("scripts") instanceof ObjectNode scripts)) return;
+            String scriptName = appType.equals("angular") ? "start" : "dev";
+            JsonNode scriptNode = scripts.get(scriptName);
+            if (scriptNode == null || !scriptNode.isTextual()) return;
+            String script = scriptNode.asText();
+            if (appType.equals("next") || appType.equals("nextjs") || appType.equals("next.js")) {
+                script = forceOption(script, "--hostname", "0.0.0.0");
+            } else {
+                script = forceOption(script, "--host", "0.0.0.0");
+            }
+            script = forceOption(script, "--port", Integer.toString(port));
+            if ((appType.equals("react") || appType.equals("vue") || appType.equals("vite"))
+                    && !script.contains("--strictPort")) {
+                script += " --strictPort";
+            }
+            scripts.put(scriptName, script);
+            OBJECT_MAPPER.writerWithDefaultPrettyPrinter().writeValue(packageJson.toFile(), root);
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not configure the project preview command", exception);
+        }
+    }
+
+    public void configureProjectRunCommand(Path appDirectory, String appType) {
+        String normalizedType = validateAppType(appType);
+        configureProjectRunCommand(appDirectory, normalizedType, resolvePortForType(normalizedType));
+    }
+
+    private String forceOption(String command, String option, String value) {
+        List<String> tokens = new ArrayList<>(List.of(command.trim().split("\\s+")));
+        List<String> configured = new ArrayList<>();
+        for (int index = 0; index < tokens.size(); index++) {
+            String token = tokens.get(index);
+            if (token.equals(option)) {
+                if (index + 1 < tokens.size() && !tokens.get(index + 1).startsWith("--")) index++;
+            } else if (!token.startsWith(option + "=")) {
+                configured.add(token);
+            }
+        }
+        configured.add(option);
+        configured.add(value);
+        return String.join(" ", configured);
     }
 
     public boolean isContainerRunning(String containerName) throws IOException, InterruptedException {
@@ -221,7 +335,7 @@ public class NewProjectCreation {
 
     private void runProcess(Path directory, String[] command, String operation)
             throws IOException, InterruptedException {
-        Path logFile = Files.createTempFile(directory, ".codeforge-", ".log");
+        Path logFile = Files.createTempFile(".codeforge-", ".log");
         try {
             Process process = new ProcessBuilder(command)
                     .directory(directory.toFile())
@@ -337,7 +451,7 @@ public class NewProjectCreation {
                 "RUN npm install --global npm@12.2.1 && npm install\n" +
                 "COPY . .\n" +
                 "EXPOSE " + port + "\n" +
-                "CMD [\"npm\", \"run\", \"dev\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"" + port + "\"]\n";
+                idleContainerCommand();
     }
 
     private String buildAngularDockerfile(int port) {
@@ -347,7 +461,7 @@ public class NewProjectCreation {
                 "RUN npm install --global npm@12.2.1 && npm install\n" +
                 "COPY . .\n" +
                 "EXPOSE " + port + "\n" +
-                "CMD [\"npx\", \"ng\", \"serve\", \"--host\", \"0.0.0.0\", \"--port\", \"" + port + "\"]\n";
+                idleContainerCommand();
     }
 
     private String buildNextDockerfile(int port) {
@@ -357,7 +471,7 @@ public class NewProjectCreation {
                 "RUN npm install --global npm@12.2.1 && npm install\n" +
                 "COPY . .\n" +
                 "EXPOSE " + port + "\n" +
-                "CMD [\"npm\", \"run\", \"dev\", \"--\", \"--hostname\", \"0.0.0.0\", \"--port\", \"" + port + "\"]\n";
+                idleContainerCommand();
     }
 
     private String buildNodeApiDockerfile(int port) {
@@ -368,7 +482,7 @@ public class NewProjectCreation {
                 "COPY . .\n" +
                 "ENV PORT=" + port + "\n" +
                 "EXPOSE " + port + "\n" +
-                "CMD [\"npm\", \"start\"]\n";
+                idleContainerCommand();
     }
 
     private String buildSpringDockerfile(int port) {
@@ -381,7 +495,11 @@ public class NewProjectCreation {
                 "WORKDIR /app\n" +
                 "COPY --from=build /workspace/target/*.jar app.jar\n" +
                 "EXPOSE " + port + "\n" +
-                "ENTRYPOINT [\"java\", \"-jar\", \"/app/app.jar\", \"--server.port=" + port + "\"]\n";
+                idleContainerCommand();
+    }
+
+    private String idleContainerCommand() {
+        return "CMD [\"sh\", \"-c\", \"while true; do sleep 3600; done\"]\n";
     }
 
     private int resolvePortForType(String appType) {
@@ -619,7 +737,7 @@ public class NewProjectCreation {
      */
 
     public FileNode directoryTree(UUID projectId, UUID userId) {
-        Project project = projectService.getOwned(projectId, userId);
+        Project project = projectService.getAccessible(projectId, userId);
         if (project.getStatus() != ProjectStatus.READY || project.getRootPath() == null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Project is not ready");
         }
@@ -657,7 +775,7 @@ public class NewProjectCreation {
             for (Path child : children.toList()) {
                 String name = child.getFileName().toString();
                 if (Files.isSymbolicLink(child)
-                        || Set.of("node_modules", ".git", "target", "dist").contains(name)) {
+                        || Set.of("node_modules", ".git", "target").contains(name)) {
                     continue;
                 }
                 node.children.add(buildTree(child));

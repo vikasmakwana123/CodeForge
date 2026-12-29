@@ -44,7 +44,7 @@ out/
 .idea/
 .vscode/
 *.iml
-.project
+.project/
 .classpath
 .settings/
 
@@ -60,3 +60,6 @@ logs/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Generated user workspaces (all projects and nested files)
+/projects/

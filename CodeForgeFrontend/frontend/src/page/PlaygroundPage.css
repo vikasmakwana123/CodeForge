@@ -77,6 +77,31 @@
   text-decoration: none;
 }
 
+.agent-chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid #35414c;
+  border-radius: 5px;
+  padding: 8px 11px;
+  background: #18212a;
+  color: #c6d3df;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.agent-chat-toggle > span {
+  color: #76bfff;
+  font-size: 15px;
+}
+
+.agent-chat-toggle:hover,
+.agent-chat-toggle-active {
+  border-color: #3977a4;
+  background: #162a39;
+  color: #e4f3ff;
+}
+
 .preview-button {
   border-color: #3a78a8;
   background: #142a3a;
@@ -289,6 +314,41 @@
   overflow: hidden;
 }
 
+.remote-file-update {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-bottom: 1px solid rgba(99, 181, 255, 0.25);
+  background: rgba(25, 55, 78, 0.45);
+  color: #c6dced;
+  font-size: 11px;
+}
+
+.remote-file-update span {
+  flex: 1;
+}
+
+.remote-file-update button {
+  padding: 6px 9px;
+  border: 1px solid rgba(99, 181, 255, 0.4);
+  border-radius: 4px;
+  background: transparent;
+  color: #c6e5ff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.remote-file-update button:hover {
+  background: rgba(99, 181, 255, 0.15);
+}
+
+@media (max-width: 900px) {
+  .playground-topbar { gap: 12px; padding: 0 12px; }
+  .playground-actions { gap: 8px; }
+  .playground-actions > .save-label { display: none; }
+}
+
 /* =========================
    TABS
 ========================= */
@@ -433,6 +493,21 @@
   overflow: hidden;
 }
 
+.terminal-resize-handle {
+  height: 6px;
+  flex: 0 0 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  background: #1e1e1e;
+  border-top: 1px solid #333;
+}
+
+.terminal-resize-handle:hover,
+.terminal-resize-handle:focus-visible {
+  background: #3a78a8;
+  outline: none;
+}
+
 /*
    Closed terminal bar
 */
@@ -508,6 +583,10 @@
   .save-label {
     display: none;
   }
+
+  .agent-chat-toggle { padding: 7px 8px; }
+  .agent-chat-toggle:not(.agent-chat-toggle-active) { font-size: 0; }
+  .agent-chat-toggle > span { font-size: 17px; }
 
   .explorer {
     display: none;

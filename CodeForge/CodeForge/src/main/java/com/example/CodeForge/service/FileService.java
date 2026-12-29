@@ -156,7 +156,7 @@ public class FileService {
     }
 
     private Path getReadyRoot(UUID projectId, UUID userId) {
-        Project project = projectService.getOwned(projectId, userId);
+        Project project = projectService.getAccessible(projectId, userId);
         if (project.getStatus() != ProjectStatus.READY || project.getRootPath() == null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Project is not ready");
         }
